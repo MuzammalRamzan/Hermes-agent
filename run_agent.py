@@ -683,7 +683,7 @@ class AIAgent:
         self.provider = provider_name or ""
         self.acp_command = acp_command or command
         self.acp_args = list(acp_args or args or [])
-        if api_mode in {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse"}:
+        if api_mode in {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse", "gemini_generate_content"}:
             self.api_mode = api_mode
         elif self.provider == "openai-codex":
             self.api_mode = "codex_responses"
@@ -698,6 +698,10 @@ class AIAgent:
         elif self.provider == "anthropic" or (provider_name is None and "api.anthropic.com" in self._base_url_lower):
             self.api_mode = "anthropic_messages"
             self.provider = "anthropic"
+        elif self.provider == "gemini-native":
+            self.api_mode = "gemini_generate_content"
+        elif "generativelanguage.googleapis.com" in self._base_url_lower and "/openai" not in self._base_url_lower:
+            self.api_mode = "gemini_generate_content"
         elif self._base_url_lower.rstrip("/").endswith("/anthropic"):
             # Third-party Anthropic-compatible endpoints (e.g. MiniMax, DashScope)
             # use a URL convention ending in /anthropic. Auto-detect these so the
@@ -956,6 +960,29 @@ class AIAgent:
             if not self.quiet_mode:
                 _gr_label = " + Guardrails" if self._bedrock_guardrail_config else ""
                 print(f"🤖 AI Agent initialized with model: {self.model} (AWS Bedrock, {self._bedrock_region}{_gr_label})")
+        elif self.api_mode == "gemini_generate_content":
+            runtime_key = (api_key or "").strip()
+            runtime_base = (base_url or "").strip().rstrip("/")
+            if not runtime_key or not runtime_base:
+                try:
+                    from hermes_cli.runtime_provider import resolve_runtime_provider
+                    rt = resolve_runtime_provider(requested=self.provider or "gemini-native")
+                    runtime_key = str(rt.get("api_key") or "").strip()
+                    runtime_base = str(rt.get("base_url") or "").strip().rstrip("/")
+                except Exception:
+                    runtime_key = runtime_key or ""
+                    runtime_base = runtime_base or ""
+            if not runtime_key or not runtime_base:
+                raise RuntimeError(
+                    "Gemini native mode requires API key and base URL. "
+                    "Set GOOGLE_API_KEY/GEMINI_API_KEY and select provider gemini-native."
+                )
+            self.api_key = runtime_key
+            self.base_url = runtime_base
+            self._client_kwargs = {"api_key": runtime_key, "base_url": runtime_base}
+            self.client = None
+            if not self.quiet_mode:
+                print(f"🤖 AI Agent initialized with model: {self.model} (Gemini native generateContent)")
         else:
             if api_key and base_url:
                 # Explicit credentials from CLI/gateway — construct directly.
@@ -2953,20 +2980,31 @@ class AIAgent:
             except Exception as e:
                 logger.debug("Could not extract API key for debug dump: %s", e)
 
+            request_url = f"{self.base_url.rstrip('/')}{'/responses' if self.api_mode == 'codex_responses' else '/chat/completions'}"
+            request_headers: Dict[str, Any] = {
+                "Authorization": f"Bearer {self._mask_api_key_for_logs(api_key)}",
+                "Content-Type": "application/json",
+            }
+            request_params: Optional[Dict[str, Any]] = None
+            if self.api_mode == "gemini_generate_content":
+                model_name = str(body.get("model") or self.model or "").strip()
+                request_url = f"{self.base_url.rstrip('/')}/models/{model_name}:generateContent"
+                request_headers = {"Content-Type": "application/json"}
+                request_params = {"key": self._mask_api_key_for_logs(getattr(self, "api_key", None))}
+
             dump_payload: Dict[str, Any] = {
                 "timestamp": datetime.now().isoformat(),
                 "session_id": self.session_id,
                 "reason": reason,
                 "request": {
                     "method": "POST",
-                    "url": f"{self.base_url.rstrip('/')}{'/responses' if self.api_mode == 'codex_responses' else '/chat/completions'}",
-                    "headers": {
-                        "Authorization": f"Bearer {self._mask_api_key_for_logs(api_key)}",
-                        "Content-Type": "application/json",
-                    },
+                    "url": request_url,
+                    "headers": request_headers,
                     "body": body,
                 },
             }
+            if request_params is not None:
+                dump_payload["request"]["params"] = request_params
 
             if error is not None:
                 error_info: Dict[str, Any] = {
@@ -5010,6 +5048,139 @@ class AIAgent:
             self._try_refresh_anthropic_client_credentials()
         return self._anthropic_client.messages.create(**api_kwargs)
 
+    def _gemini_generate_content_create(self, api_kwargs: dict):
+        import httpx as _httpx
+
+        payload = api_kwargs.get("payload") if isinstance(api_kwargs, dict) else None
+        if not isinstance(payload, dict):
+            payload = {}
+
+        model_name = str(api_kwargs.get("model") or self.model or "").strip()
+        if not model_name:
+            raise RuntimeError("Gemini native generateContent requires a non-empty model name.")
+
+        base = str(getattr(self, "base_url", "") or "").strip().rstrip("/")
+        if not base:
+            raise RuntimeError("Gemini native generateContent requires a base_url.")
+
+        key = str(getattr(self, "api_key", "") or "").strip()
+        if not key:
+            raise RuntimeError("Gemini native generateContent requires an API key (GOOGLE_API_KEY/GEMINI_API_KEY).")
+
+        url = f"{base}/models/{model_name}:generateContent"
+        timeout_seconds = api_kwargs.get("timeout")
+        try:
+            timeout_seconds = float(timeout_seconds) if timeout_seconds is not None else float(os.getenv("HERMES_API_TIMEOUT", 1800.0))
+        except Exception:
+            timeout_seconds = float(os.getenv("HERMES_API_TIMEOUT", 1800.0))
+
+        timeout = _httpx.Timeout(connect=30.0, read=timeout_seconds, write=timeout_seconds, pool=30.0)
+        with _httpx.Client(timeout=timeout) as client:
+            headers = {"Content-Type": "application/json"}
+            resp = client.post(url, headers=headers, params={"key": key}, json=payload)
+            if resp.status_code == 401:
+                retry_headers = {"Content-Type": "application/json", "X-goog-api-key": key}
+                resp = client.post(url, headers=retry_headers, json=payload)
+            if resp.status_code == 401:
+                token_like = (
+                    "." in key
+                    and not key.startswith("AIza")
+                    and not key.startswith("sk-")
+                )
+                if token_like:
+                    retry_headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+                    resp = client.post(url, headers=retry_headers, json=payload)
+        if resp.status_code >= 400:
+            text = resp.text
+            try:
+                data = resp.json()
+                if isinstance(data, dict):
+                    msg = data.get("error", {}).get("message") if isinstance(data.get("error"), dict) else None
+                    if isinstance(msg, str) and msg.strip():
+                        text = msg.strip()
+            except Exception:
+                pass
+            err = RuntimeError(f"Gemini generateContent HTTP {resp.status_code}: {text}")
+            setattr(err, "status_code", resp.status_code)
+            raise err
+        try:
+            data = resp.json()
+        except Exception as exc:
+            err = RuntimeError(f"Gemini generateContent returned non-JSON response: {resp.text}")
+            setattr(err, "status_code", resp.status_code)
+            raise err from exc
+        return self._normalize_gemini_generate_content_response(data, model_name=model_name)
+
+    def _normalize_gemini_generate_content_response(self, data: Any, *, model_name: str):
+        if not isinstance(data, dict):
+            raise RuntimeError("Gemini generateContent returned an unexpected response shape.")
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            err_msg = ""
+            prm = data.get("promptFeedback")
+            if isinstance(prm, dict):
+                err_msg = str(prm.get("blockReason") or "")
+            if err_msg:
+                raise RuntimeError(f"Gemini generateContent produced no candidates (blocked: {err_msg}).")
+            raise RuntimeError("Gemini generateContent produced no candidates.")
+
+        cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+        content = cand0.get("content") if isinstance(cand0, dict) else None
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            parts = []
+
+        text_parts: list[str] = []
+        tool_calls: list[Any] = []
+        for idx, part in enumerate(parts):
+            if not isinstance(part, dict):
+                continue
+            text = part.get("text")
+            if isinstance(text, str) and text:
+                text_parts.append(text)
+            fc = part.get("functionCall")
+            if isinstance(fc, dict):
+                fn_name = str(fc.get("name") or "").strip()
+                args_obj = fc.get("args")
+                if not isinstance(args_obj, dict):
+                    args_obj = {}
+                args_str = json.dumps(args_obj, ensure_ascii=False)
+                call_id = self._deterministic_call_id(fn_name or "function", args_str, idx)
+                tool_calls.append(SimpleNamespace(
+                    id=call_id,
+                    type="function",
+                    function=SimpleNamespace(name=fn_name, arguments=args_str),
+                ))
+
+        finish = str(cand0.get("finishReason") or cand0.get("finish_reason") or "").strip().upper()
+        finish_reason = "stop"
+        if finish in {"MAX_TOKENS", "LENGTH"}:
+            finish_reason = "length"
+        elif finish in {"STOP", "SUCCESS", ""}:
+            finish_reason = "stop"
+        elif finish in {"SAFETY", "BLOCKLIST", "RECITATION", "OTHER"}:
+            finish_reason = "stop"
+
+        assistant_message = SimpleNamespace(
+            content="".join(text_parts).strip(),
+            tool_calls=tool_calls,
+        )
+        choice = SimpleNamespace(
+            message=assistant_message,
+            finish_reason=finish_reason,
+        )
+        usage_meta = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        usage = SimpleNamespace(
+            prompt_tokens=int(usage_meta.get("promptTokenCount") or 0),
+            completion_tokens=int(usage_meta.get("candidatesTokenCount") or 0),
+            total_tokens=int(usage_meta.get("totalTokenCount") or 0),
+        )
+        return SimpleNamespace(
+            model=model_name,
+            choices=[choice],
+            usage=usage,
+        )
+
     def _interruptible_api_call(self, api_kwargs: dict):
         """
         Run the API call in a background thread so the main conversation loop
@@ -5049,6 +5220,8 @@ class AIAgent:
                     client = _get_bedrock_runtime_client(region)
                     raw_response = client.converse(**api_kwargs)
                     result["response"] = normalize_converse_response(raw_response)
+                elif self.api_mode == "gemini_generate_content":
+                    result["response"] = self._gemini_generate_content_create(api_kwargs)
                 else:
                     request_client_holder["client"] = self._create_request_openai_client(reason="chat_completion_request")
                     result["response"] = request_client_holder["client"].chat.completions.create(**api_kwargs)
@@ -5287,6 +5460,23 @@ class AIAgent:
                 return self._interruptible_api_call(api_kwargs)
             finally:
                 self._codex_on_first_delta = None
+
+        if self.api_mode == "gemini_generate_content":
+            response = self._interruptible_api_call(api_kwargs)
+            try:
+                msg = response.choices[0].message if getattr(response, "choices", None) else None
+                if msg is not None and not getattr(msg, "tool_calls", None):
+                    content = getattr(msg, "content", None)
+                    if isinstance(content, str) and content and self._has_stream_consumers():
+                        if on_first_delta:
+                            try:
+                                on_first_delta()
+                            except Exception:
+                                pass
+                        self._fire_stream_delta(content)
+            except Exception:
+                pass
+            return response
 
         # Bedrock Converse uses boto3's converse_stream() with real-time delta
         # callbacks — same UX as Anthropic and chat_completions streaming.
@@ -6429,8 +6619,154 @@ class AIAgent:
                     content[-1]["cache_control"] = {"type": "ephemeral"}
                 break
 
+    @staticmethod
+    def _content_to_text_for_gemini(content: Any) -> str:
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for part in content:
+                if isinstance(part, str):
+                    if part.strip():
+                        parts.append(part)
+                    continue
+                if not isinstance(part, dict):
+                    continue
+                text = part.get("text")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text)
+            return "\n".join(p for p in parts if p).strip()
+        return str(content)
+
+    def _build_gemini_generate_content_kwargs(self, api_messages: list) -> dict:
+        tool_name_by_id: dict[str, str] = {}
+        system_chunks: list[str] = []
+        contents: list[dict] = []
+
+        for msg in api_messages:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "user").strip().lower()
+            if role in {"system", "developer"}:
+                sys_text = self._content_to_text_for_gemini(msg.get("content"))
+                if sys_text:
+                    system_chunks.append(sys_text)
+                continue
+
+            if role == "assistant":
+                parts: list[dict] = []
+                text = self._content_to_text_for_gemini(msg.get("content"))
+                if text:
+                    parts.append({"text": text})
+                tool_calls = msg.get("tool_calls")
+                if isinstance(tool_calls, list):
+                    for idx, tc in enumerate(tool_calls):
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = tc.get("function")
+                        if not isinstance(fn, dict):
+                            continue
+                        fn_name = str(fn.get("name") or "").strip()
+                        if not fn_name:
+                            continue
+                        raw_args = fn.get("arguments", "{}")
+                        args_obj: Any
+                        if isinstance(raw_args, str):
+                            try:
+                                args_obj = json.loads(raw_args) if raw_args.strip() else {}
+                            except Exception:
+                                args_obj = {}
+                        elif isinstance(raw_args, dict):
+                            args_obj = raw_args
+                        else:
+                            args_obj = {}
+                        call_id = str(tc.get("id") or "").strip()
+                        if not call_id:
+                            args_str = json.dumps(args_obj, ensure_ascii=False)
+                            call_id = self._deterministic_call_id(fn_name, args_str, idx)
+                        tool_name_by_id[call_id] = fn_name
+                        parts.append({"functionCall": {"name": fn_name, "args": args_obj}})
+                if parts:
+                    contents.append({"role": "model", "parts": parts})
+                continue
+
+            if role == "tool":
+                call_id = str(msg.get("tool_call_id") or "").strip()
+                fn_name = tool_name_by_id.get(call_id, "")
+                raw_content = msg.get("content")
+                if isinstance(raw_content, str):
+                    try:
+                        parsed = json.loads(raw_content) if raw_content.strip() else {}
+                    except Exception:
+                        parsed = {"content": raw_content}
+                elif isinstance(raw_content, dict):
+                    parsed = raw_content
+                else:
+                    parsed = {"content": str(raw_content)}
+                if not isinstance(parsed, dict):
+                    parsed = {"content": str(parsed)}
+                if fn_name:
+                    contents.append({
+                        "role": "user",
+                        "parts": [{"functionResponse": {"name": fn_name, "response": parsed}}],
+                    })
+                else:
+                    text = self._content_to_text_for_gemini(raw_content)
+                    if text:
+                        contents.append({"role": "user", "parts": [{"text": text}]})
+                continue
+
+            text = self._content_to_text_for_gemini(msg.get("content"))
+            if text:
+                contents.append({"role": "user", "parts": [{"text": text}]})
+
+        payload: dict[str, Any] = {"contents": contents}
+        system_text = "\n\n".join([c for c in system_chunks if c]).strip()
+        if system_text:
+            payload["systemInstruction"] = {"parts": [{"text": system_text}]}
+
+        if self.tools:
+            decls: list[dict] = []
+            for tool in (self.tools or []):
+                if not isinstance(tool, dict) or tool.get("type") != "function":
+                    continue
+                fn = tool.get("function")
+                if not isinstance(fn, dict):
+                    continue
+                name = str(fn.get("name") or "").strip()
+                if not name:
+                    continue
+                params = fn.get("parameters")
+                if not isinstance(params, dict):
+                    params = {"type": "object", "properties": {}}
+                entry: dict[str, Any] = {"name": name, "parameters": params}
+                desc = fn.get("description")
+                if isinstance(desc, str) and desc.strip():
+                    entry["description"] = desc.strip()
+                decls.append(entry)
+            if decls:
+                payload["tools"] = [{"functionDeclarations": decls}]
+                payload["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+
+        if self.max_tokens is not None:
+            try:
+                payload["generationConfig"] = {"maxOutputTokens": int(self.max_tokens)}
+            except Exception:
+                pass
+
+        return {
+            "__gemini_generate_content__": True,
+            "model": self.model,
+            "timeout": float(os.getenv("HERMES_API_TIMEOUT", 1800.0)),
+            "payload": payload,
+        }
+
     def _build_api_kwargs(self, api_messages: list) -> dict:
         """Build the keyword arguments dict for the active API mode."""
+        if self.api_mode == "gemini_generate_content":
+            return self._build_gemini_generate_content_kwargs(api_messages)
         if self.api_mode == "anthropic_messages":
             from agent.anthropic_adapter import build_anthropic_kwargs
             anthropic_messages = self._prepare_anthropic_messages_for_api(api_messages)

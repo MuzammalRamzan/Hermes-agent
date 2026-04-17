@@ -25,6 +25,7 @@ Inspired by Clawdbot's ``normalizeAnthropicModelId`` pattern.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 # ---------------------------------------------------------------------------
@@ -393,6 +394,17 @@ def normalize_model_for_provider(model_input: str, target_provider: str) -> str:
     if provider in _MATCHING_PREFIX_STRIP_PROVIDERS:
         return _strip_matching_provider_prefix(name, provider)
 
+    # --- Gemini native: always use bare model IDs (strip any vendor/provider prefix) ---
+    # Users often copy "google/gemini-2.5-flash" (aggregator form) into config.
+    # Gemini's native REST endpoint expects "gemini-2.5-flash" with no vendor prefix.
+    if provider == "gemini-native":
+        bare = _strip_vendor_prefix(name).strip()
+        lower = bare.lower()
+        if lower.startswith(("gemini-", "gemma-")):
+            return bare
+        fallback = os.getenv("GEMINI_NATIVE_DEFAULT_MODEL", "gemini-2.5-flash").strip()
+        return fallback or "gemini-2.5-flash"
+
     # --- Authoritative native providers: preserve user-facing slugs as-is ---
     if provider in _AUTHORITATIVE_NATIVE_PROVIDERS:
         return name
@@ -404,4 +416,3 @@ def normalize_model_for_provider(model_input: str, target_provider: str) -> str:
 # ---------------------------------------------------------------------------
 # Batch / convenience helpers
 # ---------------------------------------------------------------------------
-

@@ -16,6 +16,7 @@ from agent.models_dev import PROVIDER_TO_MODELS_DEV, list_agentic_models, _NOISE
 class TestGeminiProviderRegistry:
     def test_gemini_in_registry(self):
         assert "gemini" in PROVIDER_REGISTRY
+        assert "gemini-native" in PROVIDER_REGISTRY
 
     def test_gemini_config(self):
         pconfig = PROVIDER_REGISTRY["gemini"]
@@ -31,6 +32,12 @@ class TestGeminiProviderRegistry:
 
     def test_gemini_base_url(self):
         assert "generativelanguage.googleapis.com" in PROVIDER_REGISTRY["gemini"].inference_base_url
+
+    def test_gemini_native_config(self):
+        pconfig = PROVIDER_REGISTRY["gemini-native"]
+        assert pconfig.id == "gemini-native"
+        assert pconfig.auth_type == "api_key"
+        assert pconfig.inference_base_url == "https://generativelanguage.googleapis.com/v1beta"
 
 
 # ── Provider Aliases ──
@@ -51,6 +58,7 @@ def _clean_provider_env(monkeypatch):
 class TestGeminiAliases:
     def test_explicit_gemini(self):
         assert resolve_provider("gemini") == "gemini"
+        assert resolve_provider("gemini-native") == "gemini-native"
 
     def test_alias_google(self):
         assert resolve_provider("google") == "gemini"
@@ -121,6 +129,15 @@ class TestGeminiCredentials:
         assert result["api_key"] == "google-key"
         assert result["base_url"] == "https://generativelanguage.googleapis.com/v1beta/openai"
 
+    def test_runtime_gemini_native(self, monkeypatch):
+        monkeypatch.setenv("GOOGLE_API_KEY", "google-key")
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+        result = resolve_runtime_provider(requested="gemini-native")
+        assert result["provider"] == "gemini-native"
+        assert result["api_mode"] == "gemini_generate_content"
+        assert result["api_key"] == "google-key"
+        assert result["base_url"] == "https://generativelanguage.googleapis.com/v1beta"
+
 
 # ── Model Catalog ──
 
@@ -151,6 +168,12 @@ class TestGeminiModelNormalization:
 
     def test_strip_vendor_prefix(self):
         assert normalize_model_for_provider("google/gemini-2.5-flash", "gemini") == "google/gemini-2.5-flash"
+
+    def test_gemini_native_strips_vendor_prefix(self):
+        assert normalize_model_for_provider("google/gemini-2.5-flash", "gemini-native") == "gemini-2.5-flash"
+
+    def test_gemini_native_replaces_openai_model_with_default(self):
+        assert normalize_model_for_provider("openai/gpt-4o-mini", "gemini-native") == "gemini-2.5-flash"
 
     def test_gemma_vendor_detection(self):
         assert detect_vendor("gemma-4-31b-it") == "google"
@@ -210,6 +233,18 @@ class TestGeminiAgentInit:
             )
             assert agent.api_mode == "chat_completions"
             assert agent.provider == "gemini"
+
+    def test_gemini_native_agent_uses_generate_content(self, monkeypatch):
+        monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+        from run_agent import AIAgent
+        agent = AIAgent(
+            model="gemini-2.5-flash",
+            provider="gemini-native",
+            api_key="test-key",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+        )
+        assert agent.api_mode == "gemini_generate_content"
+        assert agent.provider == "gemini-native"
 
 
 # ── models.dev Integration ──
