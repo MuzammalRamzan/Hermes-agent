@@ -145,6 +145,14 @@ PROVIDER_REGISTRY: Dict[str, ProviderConfig] = {
         api_key_env_vars=("GOOGLE_API_KEY", "GEMINI_API_KEY"),
         base_url_env_var="GEMINI_BASE_URL",
     ),
+    "gemini-native": ProviderConfig(
+        id="gemini-native",
+        name="Google AI Studio (Native)",
+        auth_type="api_key",
+        inference_base_url="https://generativelanguage.googleapis.com/v1beta",
+        api_key_env_vars=("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+        base_url_env_var="GEMINI_NATIVE_BASE_URL",
+    ),
     "zai": ProviderConfig(
         id="zai",
         name="Z.AI / GLM",

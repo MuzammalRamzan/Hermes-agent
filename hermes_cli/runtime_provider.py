@@ -45,6 +45,8 @@ def _detect_api_mode_for_url(base_url: str) -> Optional[str]:
         return "codex_responses"
     if "api.openai.com" in normalized and "openrouter" not in normalized:
         return "codex_responses"
+    if "generativelanguage.googleapis.com" in normalized and "/openai" not in normalized:
+        return "gemini_generate_content"
     return None
 
 
@@ -126,7 +128,7 @@ def _copilot_runtime_api_mode(model_cfg: Dict[str, Any], api_key: str) -> str:
         return "chat_completions"
 
 
-_VALID_API_MODES = {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse"}
+_VALID_API_MODES = {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse", "gemini_generate_content"}
 
 
 def _parse_api_mode(raw: Any) -> Optional[str]:
@@ -165,6 +167,8 @@ def _resolve_runtime_from_pool_entry(
         base_url = cfg_base_url or base_url or "https://api.anthropic.com"
     elif provider == "openrouter":
         base_url = base_url or OPENROUTER_BASE_URL
+    elif provider == "gemini-native":
+        api_mode = "gemini_generate_content"
     elif provider == "xai":
         api_mode = "codex_responses"
     elif provider == "nous":
@@ -932,6 +936,8 @@ def resolve_runtime_provider(
             api_mode = _copilot_runtime_api_mode(model_cfg, creds.get("api_key", ""))
         elif provider == "xai":
             api_mode = "codex_responses"
+        elif provider == "gemini-native":
+            api_mode = "gemini_generate_content"
         else:
             configured_provider = str(model_cfg.get("provider") or "").strip().lower()
             # Only honor persisted api_mode when it belongs to the same provider family.
